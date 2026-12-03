@@ -404,3 +404,6 @@ transfer-ram-budget-value = { $mb } MiB
 transfer-ram-budget-legacy = Legacy (128 KiB)
 transfer-read-ahead = Pipelined read-ahead
 transfer-small-file-batching = Batch small files in RAM
+
+## Root Access
+open-as-root = Open as root
