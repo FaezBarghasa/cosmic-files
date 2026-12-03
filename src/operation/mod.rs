@@ -18,6 +18,8 @@ use crate::spawn_detached::spawn_detached;
 use crate::trash::{Trash, TrashExt, TrashItem};
 use crate::{archive, fl};
 
+pub use self::buffer_pool::{RamSlab, RamSlabPool};
+pub mod buffer_pool;
 pub use self::controller::{Controller, ControllerState};
 pub mod controller;
 

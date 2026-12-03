@@ -42,6 +42,7 @@ impl Default for Controller {
 impl Controller {
     pub async fn check(&self) -> Result<(), ControllerState> {
         loop {
+            let notified = self.inner.notify.notified();
             match self.state() {
                 ControllerState::Cancelled => return Err(ControllerState::Cancelled),
                 ControllerState::Failed => return Err(ControllerState::Failed),
@@ -49,7 +50,16 @@ impl Controller {
                 ControllerState::Running => return Ok(()),
             }
 
-            self.inner.notify.notified().await;
+            notified.await;
+        }
+    }
+
+    /// Fast synchronous check that avoids entering an async executor when not paused.
+    pub fn check_fast(&self) -> Result<(), ControllerState> {
+        match self.state() {
+            ControllerState::Cancelled => Err(ControllerState::Cancelled),
+            ControllerState::Failed => Err(ControllerState::Failed),
+            ControllerState::Paused | ControllerState::Running => Ok(()),
         }
     }
 
@@ -64,14 +74,14 @@ impl Controller {
     }
 
     pub fn state(&self) -> ControllerState {
-        ControllerState::try_from(self.inner.state.load(atomic::Ordering::Relaxed))
+        ControllerState::try_from(self.inner.state.load(atomic::Ordering::Acquire))
             .unwrap_or(ControllerState::Failed)
     }
 
     pub fn set_state(&self, state: ControllerState) {
         self.inner
             .state
-            .store(state.into(), atomic::Ordering::Relaxed);
+            .store(state.into(), atomic::Ordering::Release);
         self.inner.notify.notify_waiters();
     }
 
@@ -100,11 +110,12 @@ impl Controller {
     /// Use this to pause futures.
     pub async fn until_paused(&self) {
         loop {
+            let notified = self.inner.notify.notified();
             if matches!(self.state(), ControllerState::Paused) {
                 return;
             }
 
-            self.inner.notify.notified().await;
+            notified.await;
         }
     }
 
@@ -113,6 +124,7 @@ impl Controller {
     /// Use this to resume futures.
     pub async fn until_unpaused(&self) {
         loop {
+            let notified = self.inner.notify.notified();
             if !matches!(
                 self.state(),
                 ControllerState::Paused | ControllerState::Cancelled | ControllerState::Failed
@@ -120,13 +132,23 @@ impl Controller {
                 return;
             }
 
-            self.inner.notify.notified().await;
+            notified.await;
         }
     }
 
     pub fn unpause(&self) {
-        if !self.is_cancelled() | !self.is_failed() {
-            self.set_state(ControllerState::Running);
+        if self
+            .inner
+            .state
+            .compare_exchange(
+                ControllerState::Paused.into(),
+                ControllerState::Running.into(),
+                atomic::Ordering::Release,
+                atomic::Ordering::Relaxed,
+            )
+            .is_ok()
+        {
+            self.inner.notify.notify_waiters();
         }
     }
 }
