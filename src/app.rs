@@ -3677,6 +3677,13 @@ impl Application for App {
             }
             Message::NotifyEvents(events) => {
                 log::debug!("{events:?}");
+                if let Ok(mut cache) = crate::scan::cache::DIR_CACHE.lock() {
+                    for event in &events {
+                        for event_path in &event.paths {
+                            cache.invalidate_path(event_path);
+                        }
+                    }
+                }
 
                 let mut needs_reload = Vec::new();
                 let entities: Box<[_]> = self.tab_model.iter().collect();
