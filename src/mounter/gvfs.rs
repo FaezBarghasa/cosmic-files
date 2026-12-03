@@ -772,11 +772,11 @@ impl Mounter for Gvfs {
                     move |mut output: cosmic::iced::futures::channel::mpsc::Sender<
                         MounterMessage,
                     >| async move {
-                        command_tx.send(Cmd::Rescan);
+                        let _ = command_tx.send(Cmd::Rescan);
                         while let Some(event) = event_rx.recv().await {
                             let res = match event {
                                 Event::Changed => {
-                                    command_tx.send(Cmd::Rescan);
+                                    let _ = command_tx.send(Cmd::Rescan);
                                     Ok(())
                                 }
                                 Event::Items(items) => {
