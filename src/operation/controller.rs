@@ -170,3 +170,27 @@ impl Drop for Controller {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unpause_does_not_resurrect_cancelled_or_failed() {
+        let c = Controller::default();
+        c.cancel();
+        c.unpause();
+        assert_eq!(c.state(), ControllerState::Cancelled);
+
+        let c2 = Controller::default();
+        c2.set_state(ControllerState::Failed);
+        c2.unpause();
+        assert_eq!(c2.state(), ControllerState::Failed);
+
+        let c3 = Controller::default();
+        c3.pause();
+        assert_eq!(c3.state(), ControllerState::Paused);
+        c3.unpause();
+        assert_eq!(c3.state(), ControllerState::Running);
+    }
+}

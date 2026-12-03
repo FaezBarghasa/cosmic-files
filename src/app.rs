@@ -437,6 +437,9 @@ pub enum Message {
     SetShowDetails(bool),
     SetShowRecents(bool),
     SetTypeToSearch(TypeToSearch),
+    SetTransferRamBudgetMb(u32),
+    SetTransferReadAhead(bool),
+    SetTransferSmallFileBatching(bool),
     SystemThemeModeChange,
     Size(window::Id, Size),
     TabActivate(Entity),
@@ -2234,6 +2237,39 @@ impl App {
                 .add({
                     settings::item::builder(fl!("show-recents"))
                         .toggler(self.config.show_recents, Message::SetShowRecents)
+                })
+                .into(),
+            settings::section()
+                .title(fl!("transfer-cache"))
+                .add({
+                    let max_mb = crate::config::TransferCacheConfig::max_safe_ram_mb()
+                        .unwrap_or(2048)
+                        .min(4096);
+                    let ram_mb = self.config.transfer_cache.ram_budget_mb.min(max_mb);
+                    let label = if ram_mb == 0 {
+                        fl!("transfer-ram-budget-legacy")
+                    } else {
+                        fl!("transfer-ram-budget-value", mb = ram_mb)
+                    };
+                    settings::item::builder(fl!("transfer-ram-budget"))
+                        .description(label)
+                        .control(widget::slider(
+                            0..=max_mb,
+                            ram_mb,
+                            Message::SetTransferRamBudgetMb,
+                        ))
+                })
+                .add({
+                    settings::item::builder(fl!("transfer-read-ahead")).toggler(
+                        self.config.transfer_cache.enable_read_ahead,
+                        Message::SetTransferReadAhead,
+                    )
+                })
+                .add({
+                    settings::item::builder(fl!("transfer-small-file-batching")).toggler(
+                        self.config.transfer_cache.enable_small_file_batching,
+                        Message::SetTransferSmallFileBatching,
+                    )
                 })
                 .into(),
         ])
@@ -4349,6 +4385,24 @@ impl Application for App {
                 config_set!(type_to_search, type_to_search);
                 return self.update_config();
             }
+            Message::SetTransferRamBudgetMb(ram_budget_mb) => {
+                let mut transfer_cache = self.config.transfer_cache;
+                transfer_cache.ram_budget_mb = ram_budget_mb;
+                config_set!(transfer_cache, transfer_cache);
+                return self.update_config();
+            }
+            Message::SetTransferReadAhead(enable_read_ahead) => {
+                let mut transfer_cache = self.config.transfer_cache;
+                transfer_cache.enable_read_ahead = enable_read_ahead;
+                config_set!(transfer_cache, transfer_cache);
+                return self.update_config();
+            }
+            Message::SetTransferSmallFileBatching(enable_small_file_batching) => {
+                let mut transfer_cache = self.config.transfer_cache;
+                transfer_cache.enable_small_file_batching = enable_small_file_batching;
+                config_set!(transfer_cache, transfer_cache);
+                return self.update_config();
+            }
             Message::SystemThemeModeChange => {
                 return self.update_config();
             }
@@ -4767,9 +4821,10 @@ impl Application for App {
                             for path in &*recently_trashed {
                                 for item in &items {
                                     if let ItemMetadata::Trash { ref entry, .. } = item.metadata
-                                        && &entry.original_path == path {
-                                            paths.push(entry.clone());
-                                        }
+                                        && &entry.original_path == path
+                                    {
+                                        paths.push(entry.clone());
+                                    }
                                 }
                             }
                         }

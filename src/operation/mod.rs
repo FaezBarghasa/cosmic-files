@@ -785,12 +785,9 @@ impl Operation {
                                     }
                                     if controller.is_paused() {
                                         futures::executor::block_on(async {
-                                            controller
-                                                .check()
-                                                .await
-                                                .map_err(|s| {
-                                                    OperationError::from_state(s, &controller)
-                                                })
+                                            controller.check().await.map_err(|s| {
+                                                OperationError::from_state(s, &controller)
+                                            })
                                         })?;
                                     }
 
@@ -798,8 +795,7 @@ impl Operation {
 
                                     let mut zip_options = zip::write::SimpleFileOptions::default();
                                     if let Some(pw) = password.as_deref() {
-                                        zip_options =
-                                            zip_options.with_aes_encryption(Aes256, pw);
+                                        zip_options = zip_options.with_aes_encryption(Aes256, pw);
                                     }
                                     if let Some(relative_path) = path
                                         .strip_prefix(relative_root)

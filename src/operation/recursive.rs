@@ -4,7 +4,6 @@
 use super::{Controller, OperationSelection, RamSlabPool, ReplaceResult, copy_unique_path};
 use crate::config::TransferCacheConfig;
 use crate::operation::{OperationError, SYNC_BATCH, sync_to_disk};
-use std::sync::Arc;
 use anyhow::Context as AnyhowContext;
 use compio::BufResult;
 use compio::buf::{IntoInner, IoBuf};
@@ -22,6 +21,7 @@ use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 use walkdir::WalkDir;
 

@@ -101,3 +101,32 @@ impl Drop for RamSlab {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_zero_budget_uses_128k_single_slab() {
+        let cfg = TransferCacheConfig {
+            ram_budget_mb: 0,
+            ..Default::default()
+        };
+        let pool = RamSlabPool::from_config(&cfg);
+        assert_eq!(pool.chunk_size(), TransferCacheConfig::LEGACY_CHUNK_BYTES);
+        assert_eq!(pool.max_slabs(), 1);
+    }
+
+    #[tokio::test]
+    async fn slab_is_recycled_on_drop() {
+        let pool = RamSlabPool::new(128 * 1024, 2);
+        {
+            let mut s1 = pool.acquire().await.expect("slab 1");
+            let buf = s1.take_buf();
+            assert_eq!(buf.len(), 128 * 1024);
+            s1.put_buf(buf);
+        }
+        let free_count = pool.free_slabs.lock().unwrap().len();
+        assert_eq!(free_count, 1);
+    }
+}
