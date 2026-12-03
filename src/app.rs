@@ -189,6 +189,9 @@ pub enum Action {
     TabPrev,
     TabViewGrid,
     TabViewList,
+    ToggleSplitView,
+    CopyToOppositePane,
+    MoveToOppositePane,
     ToggleFoldersFirst,
     ToggleShowHidden,
     ToggleSort(HeadingOptions),
@@ -269,6 +272,9 @@ impl Action {
             Self::TabPrev => Message::TabPrev,
             Self::TabViewGrid => Message::TabView(entity_opt, tab::View::Grid),
             Self::TabViewList => Message::TabView(entity_opt, tab::View::List),
+            Self::ToggleSplitView => Message::ToggleSplitView,
+            Self::CopyToOppositePane => Message::CopyToOppositePane,
+            Self::MoveToOppositePane => Message::MoveToOppositePane,
             Self::ToggleFoldersFirst => Message::ToggleFoldersFirst,
             Self::ToggleShowHidden => Message::ToggleShowHidden,
             Self::ToggleSort(sort) => {
@@ -464,6 +470,9 @@ pub enum Message {
     ToggleContextPage(ContextPage),
     ToggleFoldersFirst,
     ToggleShowHidden,
+    ToggleSplitView,
+    CopyToOppositePane,
+    MoveToOppositePane,
     Undo(usize),
     UndoTrash(widget::ToastId, Arc<[PathBuf]>),
     UndoTrashStart(Vec<TrashItem>),
@@ -589,6 +598,12 @@ pub enum DialogPage {
         parent: PathBuf,
         name: String,
         dir: bool,
+    },
+    BulkRename {
+        paths: Vec<PathBuf>,
+        find: String,
+        replace: String,
+        use_regex: bool,
     },
     Replace {
         from: Box<Item>,
@@ -726,6 +741,9 @@ pub struct App {
     nav_bar_context_id: segmented_button::Entity,
     nav_model: segmented_button::SingleSelectModel,
     tab_model: segmented_button::Model<segmented_button::SingleSelect>,
+    split_view: bool,
+    secondary_tab: Option<Entity>,
+    combined_context_actions: Vec<crate::config::ContextActionPreset>,
     config_handler: Option<cosmic_config::Config>,
     state_handler: Option<cosmic_config::Config>,
     config: Config,
@@ -2423,6 +2441,14 @@ impl Application for App {
                 ),
             ]);
 
+        let nemo_actions = crate::context_action::load_nemo_actions();
+        let combined_context_actions: Vec<_> = flags
+            .config
+            .context_actions
+            .iter()
+            .chain(nemo_actions.iter())
+            .cloned()
+            .collect();
         if matches!(flags.mode, Mode::Desktop) {
             core.set_auto_blur(Auto::Window | Auto::Popup);
         }
@@ -2432,6 +2458,9 @@ impl Application for App {
             nav_bar_context_id: segmented_button::Entity::null(),
             nav_model: segmented_button::ModelBuilder::default().build(),
             tab_model: segmented_button::ModelBuilder::default().build(),
+            split_view: false,
+            secondary_tab: None,
+            combined_context_actions,
             config_handler: flags.config_handler,
             state_handler: flags.state_handler,
             config: flags.config,
@@ -3289,6 +3318,29 @@ impl Application for App {
                             let to = parent.join(name);
                             tasks.push(self.operation(Operation::Rename { from, to }));
                         }
+                        DialogPage::BulkRename {
+                            paths,
+                            find,
+                            replace,
+                            use_regex,
+                        } => {
+                            let previews = crate::bulk_rename::preview_renames(
+                                &paths,
+                                &crate::bulk_rename::BulkRenameRule::FindReplace {
+                                    find,
+                                    replace,
+                                    use_regex,
+                                },
+                            );
+                            for preview in previews {
+                                if !preview.conflict && preview.original != preview.target {
+                                    tasks.push(self.operation(Operation::Rename {
+                                        from: preview.original,
+                                        to: preview.target,
+                                    }));
+                                }
+                            }
+                        }
                         DialogPage::Replace { .. } => {
                             log::warn!("replace dialog should be completed with replace result");
                         }
@@ -3802,10 +3854,7 @@ impl Application for App {
                             Ok(exe) => {
                                 let mut cmd = build_pkexec_command(
                                     exe.as_os_str(),
-                                    [
-                                        std::ffi::OsStr::new("--no-daemon"),
-                                        path.as_os_str(),
-                                    ],
+                                    [std::ffi::OsStr::new("--no-daemon"), path.as_os_str()],
                                 );
                                 if let Err(err) = spawn_detached(&mut cmd) {
                                     log::error!(
@@ -3825,10 +3874,8 @@ impl Application for App {
                             && let Some(app_cmd) =
                                 app.command(&[&path]).and_then(|v| v.into_iter().next())
                         {
-                            let mut cmd = build_pkexec_command(
-                                app_cmd.get_program(),
-                                app_cmd.get_args(),
-                            );
+                            let mut cmd =
+                                build_pkexec_command(app_cmd.get_program(), app_cmd.get_args());
                             if let Err(err) = spawn_detached(&mut cmd) {
                                 log::error!(
                                     "failed to open {} as root with {:?}: {err}",
@@ -4393,8 +4440,17 @@ impl Application for App {
                             }
                         })
                         .collect();
-                    if !selected.is_empty() {
-                        //TODO: batch rename
+                    if selected.len() > 1 {
+                        return Task::batch([
+                            self.dialog_pages.push_back(DialogPage::BulkRename {
+                                paths: selected.into_vec(),
+                                find: String::new(),
+                                replace: String::new(),
+                                use_regex: false,
+                            }),
+                            widget::text_input::focus(self.dialog_text_input.clone()),
+                        ]);
+                    } else if !selected.is_empty() {
                         let mut last_name = String::new();
                         let tasks: Vec<_> = selected
                             .into_iter()
@@ -4610,6 +4666,62 @@ impl Application for App {
                 let mut config = self.config.tab;
                 config.folders_first = !config.folders_first;
                 return self.update(Message::TabConfig(config));
+            }
+            Message::ToggleSplitView => {
+                self.split_view = !self.split_view;
+                if self.split_view {
+                    if self.secondary_tab.is_none()
+                        || self.secondary_tab == Some(self.tab_model.active())
+                    {
+                        let other = self
+                            .tab_model
+                            .iter()
+                            .find(|&e| e != self.tab_model.active());
+                        if let Some(other_entity) = other {
+                            self.secondary_tab = Some(other_entity);
+                        } else if let Some(active_tab) =
+                            self.tab_model.data::<Tab>(self.tab_model.active())
+                        {
+                            let loc = active_tab.location.clone();
+                            let task = self.open_tab(loc, false, None);
+                            self.secondary_tab = self
+                                .tab_model
+                                .iter()
+                                .find(|&e| e != self.tab_model.active());
+                            return task;
+                        }
+                    }
+                } else {
+                    self.secondary_tab = None;
+                }
+            }
+            Message::CopyToOppositePane => {
+                if self.split_view
+                    && let Some(sec_entity) = self.secondary_tab
+                    && let Some(sec_tab) = self.tab_model.data::<Tab>(sec_entity)
+                    && let Some(dest) = sec_tab.location.path_opt().cloned()
+                {
+                    let paths: Vec<PathBuf> = self.selected_paths(None).collect();
+                    if !paths.is_empty() {
+                        return self.operation(Operation::Copy { paths, to: dest });
+                    }
+                }
+            }
+            Message::MoveToOppositePane => {
+                if self.split_view
+                    && let Some(sec_entity) = self.secondary_tab
+                    && let Some(sec_tab) = self.tab_model.data::<Tab>(sec_entity)
+                    && let Some(dest) = sec_tab.location.path_opt().cloned()
+                {
+                    let paths: Vec<PathBuf> = self.selected_paths(None).collect();
+                    if !paths.is_empty() {
+                        return self.operation(Operation::Move {
+                            paths,
+                            to: dest,
+                            cross_device_copy: true,
+                        });
+                    }
+                }
             }
             Message::ToggleShowHidden => {
                 let mut config = self.config.tab;
@@ -6273,6 +6385,110 @@ impl Application for App {
                         .spacing(space_xxs),
                     )
             }
+            DialogPage::BulkRename {
+                paths,
+                find,
+                replace,
+                use_regex,
+            } => {
+                let previews = crate::bulk_rename::preview_renames(
+                    paths,
+                    &crate::bulk_rename::BulkRenameRule::FindReplace {
+                        find: find.clone(),
+                        replace: replace.clone(),
+                        use_regex: *use_regex,
+                    },
+                );
+                let has_conflict = previews.iter().any(|p| p.conflict);
+                let has_changes = previews.iter().any(|p| p.original != p.target);
+                let complete_maybe = if has_changes && !has_conflict {
+                    Some(Message::DialogComplete)
+                } else {
+                    None
+                };
+
+                let mut preview_lines = widget::column::with_capacity(6).spacing(space_xxs);
+                for p in previews.iter().take(5) {
+                    let from_name = p
+                        .original
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default();
+                    let to_name = p
+                        .target
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default();
+                    let line = if p.conflict {
+                        format!("{from_name} -> {to_name} (conflict)")
+                    } else {
+                        format!("{from_name} -> {to_name}")
+                    };
+                    preview_lines = preview_lines.push(widget::text::caption(line));
+                }
+
+                let paths_c1 = paths.clone();
+                let find_c1 = find.clone();
+                let replace_c1 = replace.clone();
+                let use_regex_c1 = *use_regex;
+
+                let paths_c2 = paths.clone();
+                let find_c2 = find.clone();
+                let replace_c2 = replace.clone();
+                let use_regex_c2 = *use_regex;
+
+                let paths_c3 = paths.clone();
+                let find_c3 = find.clone();
+                let replace_c3 = replace.clone();
+
+                widget::dialog()
+                    .title(format!("Bulk Rename ({} items)", paths.len()))
+                    .primary_action(
+                        widget::button::suggested(fl!("rename-confirm"))
+                            .on_press_maybe(complete_maybe),
+                    )
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel")).on_press(Message::DialogCancel),
+                    )
+                    .control(
+                        widget::column::with_children([
+                            widget::text_input("Find", find)
+                                .id(self.dialog_text_input.clone())
+                                .on_input(move |new_find| {
+                                    Message::DialogUpdate(DialogPage::BulkRename {
+                                        paths: paths_c1.clone(),
+                                        find: new_find,
+                                        replace: replace_c1.clone(),
+                                        use_regex: use_regex_c1,
+                                    })
+                                })
+                                .into(),
+                            widget::text_input("Replace with", replace)
+                                .on_input(move |new_replace| {
+                                    Message::DialogUpdate(DialogPage::BulkRename {
+                                        paths: paths_c2.clone(),
+                                        find: find_c2.clone(),
+                                        replace: new_replace,
+                                        use_regex: use_regex_c2,
+                                    })
+                                })
+                                .into(),
+                            widget::toggler(*use_regex)
+                                .label(String::from("Use regex"))
+                                .on_toggle(move |new_regex| {
+                                    Message::DialogUpdate(DialogPage::BulkRename {
+                                        paths: paths_c3.clone(),
+                                        find: find_c3.clone(),
+                                        replace: replace_c3.clone(),
+                                        use_regex: new_regex,
+                                    })
+                                })
+                                .into(),
+                            preview_lines.into(),
+                        ])
+                        .spacing(space_xxs),
+                    )
+            }
             DialogPage::RenameItem {
                 from,
                 parent,
@@ -6663,15 +6879,53 @@ impl Application for App {
 
         let entity = self.tab_model.active();
         if let Some(tab) = self.tab_model.data::<Tab>(entity) {
-            let tab_view = tab
+            if let Location::Network(uri, ..) = &tab.location
+                && uri.starts_with("admin://")
+            {
+                tab_column = tab_column.push(
+                    widget::container(widget::text::caption(
+                        "Root (admin://) — elevated permissions active",
+                    ))
+                    .width(Length::Fill)
+                    .padding([space_xxs, space_s]),
+                );
+            }
+            let primary_view = tab
                 .view(
                     &self.key_binds,
                     &self.modifiers,
                     self.clipboard_has_content(),
-                    &self.config.context_actions,
+                    &self.combined_context_actions,
                 )
                 .map(move |message| Message::TabMessage(Some(entity), message));
-            tab_column = tab_column.push(tab_view);
+
+            if self.split_view
+                && let Some(sec_entity) = self.secondary_tab
+                && sec_entity != entity
+                && let Some(sec_tab) = self.tab_model.data::<Tab>(sec_entity)
+            {
+                let secondary_view = sec_tab
+                    .view(
+                        &self.key_binds,
+                        &self.modifiers,
+                        self.clipboard_has_content(),
+                        &self.combined_context_actions,
+                    )
+                    .map(move |message| Message::TabMessage(Some(sec_entity), message));
+                tab_column = tab_column.push(
+                    widget::row::with_capacity(3)
+                        .push(widget::container(primary_view).width(Length::FillPortion(1)))
+                        .push(widget::divider::vertical::default())
+                        .push(widget::container(secondary_view).width(Length::FillPortion(1)))
+                        .height(Length::Fill),
+                );
+            } else {
+                tab_column = tab_column.push(primary_view);
+            }
+
+            if matches!(self.mode, Mode::App) {
+                tab_column = tab_column.push(self.status_bar_view(tab));
+            }
         } else {
             //TODO
         }
@@ -7429,6 +7683,79 @@ pub(crate) mod test_utils {
             std::ffi::OsStr::new("/usr/bin/cosmic-edit"),
             std::ffi::OsStr::new("/etc/hosts"),
         ]));
+    }
+}
+
+impl App {
+    fn status_bar_view(&self, tab: &Tab) -> Element<'_, Message> {
+        let cosmic_theme::Spacing {
+            space_xs, space_s, ..
+        } = theme::spacing();
+        let mut total_items = 0usize;
+        let mut selected_count = 0usize;
+        let mut selected_bytes = 0u64;
+
+        if let Some(items) = tab.items_opt() {
+            total_items = items.len();
+            for item in items {
+                if item.state.selected {
+                    selected_count += 1;
+                    if let crate::item::ItemMetadata::Path { metadata, .. } = &item.metadata
+                        && !metadata.is_dir()
+                    {
+                        selected_bytes = selected_bytes.saturating_add(metadata.len());
+                    }
+                }
+            }
+        }
+
+        let mut summary = if selected_count > 0 {
+            format!(
+                "{total_items} items ({selected_count} selected, {})",
+                crate::format_size(selected_bytes)
+            )
+        } else {
+            format!("{total_items} items")
+        };
+
+        if let Some(path) = tab.location.path_opt()
+            && let Some(free) = available_disk_space(path)
+        {
+            summary.push_str(&format!("  •  Free: {}", crate::format_size(free)));
+        }
+
+        if let Some((_, (_, controller))) = self.pending_operations.iter().next() {
+            let bps = controller.speed_bps();
+            if bps > 0 {
+                summary.push_str(&format!("  •  Transfer: {}/s", crate::format_size(bps)));
+            }
+        }
+
+        widget::container(widget::text::caption(summary))
+            .width(Length::Fill)
+            .padding([space_xs, space_s])
+            .into()
+    }
+}
+
+fn available_disk_space(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `c_path` is NUL-terminated and `stat` is a valid zeroed `libc::statvfs`.
+        if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } == 0 {
+            Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
     }
 }
 
