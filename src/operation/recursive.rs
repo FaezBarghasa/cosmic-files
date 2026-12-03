@@ -86,6 +86,7 @@ pub struct Context {
     buf: Vec<u8>,
     pool: Arc<RamSlabPool>,
     enable_read_ahead: bool,
+    enable_small_file_batching: bool,
     controller: Controller,
     on_progress: Box<dyn OnProgress>,
     on_replace: Pin<Box<dyn OnReplace>>,
@@ -117,6 +118,8 @@ impl Context {
             buf: vec![0u8; pool.chunk_size()],
             pool,
             enable_read_ahead: cache_cfg.enable_read_ahead && cache_cfg.ram_budget_mb > 0,
+            enable_small_file_batching: cache_cfg.enable_small_file_batching
+                && cache_cfg.ram_budget_mb > 0,
             controller,
             on_progress: Box::new(|_op, _progress| {}),
             on_replace: Box::pin(|_op, _count| Box::pin(async { ReplaceResult::Cancel })),
@@ -444,8 +447,18 @@ impl Op {
         result
     }
 
-    fn enable_read_ahead_pipeline(&self, ctx: &Context) -> bool {
-        ctx.enable_read_ahead && ctx.pool.max_slabs() > 1
+    fn enable_read_ahead_pipeline(&self, ctx: &Context, total_bytes: Option<u64>) -> bool {
+        if !ctx.enable_read_ahead || ctx.pool.max_slabs() <= 1 {
+            return false;
+        }
+        // Small files fit in a single slab; avoid spawning a reader thread when batching or tiny.
+        if ctx.enable_small_file_batching
+            && let Some(len) = total_bytes
+            && len <= ctx.pool.chunk_size() as u64
+        {
+            return false;
+        }
+        true
     }
 
     async fn run_inner(
@@ -608,9 +621,10 @@ impl Op {
         }
 
         // Prevent spamming the progress callbacks.
+        let transfer_start = Instant::now();
         let mut last_progress_update = Instant::now();
 
-        if self.enable_read_ahead_pipeline(ctx) {
+        if self.enable_read_ahead_pipeline(ctx, progress.total_bytes) {
             let queue_depth = ctx.pool.max_slabs().clamp(2, 16);
             let (tx, mut rx) = tokio::sync::mpsc::channel::<
                 Result<(super::RamSlab, usize, u64), std::io::Error>,
@@ -720,6 +734,11 @@ impl Op {
                 let current = Instant::now();
                 if current.duration_since(last_progress_update).as_millis() > 49 {
                     last_progress_update = current;
+                    let elapsed = current.duration_since(transfer_start).as_secs_f64();
+                    if elapsed > 0.05 {
+                        ctx.controller
+                            .set_speed_bps((progress.current_bytes as f64 / elapsed) as u64);
+                    }
                     (ctx.on_progress)(self, &progress);
 
                     if let Err(state) = ctx.controller.check().await {
@@ -803,6 +822,11 @@ impl Op {
                 let current = Instant::now();
                 if current.duration_since(last_progress_update).as_millis() > 49 {
                     last_progress_update = current;
+                    let elapsed = current.duration_since(transfer_start).as_secs_f64();
+                    if elapsed > 0.05 {
+                        ctx.controller
+                            .set_speed_bps((progress.current_bytes as f64 / elapsed) as u64);
+                    }
                     (ctx.on_progress)(self, &progress);
 
                     if let Err(state) = ctx.controller.check().await {

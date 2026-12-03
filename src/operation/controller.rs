@@ -1,7 +1,7 @@
 use atomic_float::AtomicF32;
 use num_enum::{IntoPrimitive, TryFromPrimitive};
 use std::sync::Arc;
-use std::sync::atomic::{self, AtomicU16};
+use std::sync::atomic::{self, AtomicU16, AtomicU64};
 use tokio::sync::Notify;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, IntoPrimitive, TryFromPrimitive)]
@@ -17,6 +17,7 @@ pub enum ControllerState {
 struct ControllerInner {
     state: AtomicU16,
     progress: AtomicF32,
+    speed_bps: AtomicU64,
     notify: Notify,
 }
 
@@ -33,6 +34,7 @@ impl Default for Controller {
             inner: Arc::new(ControllerInner {
                 state: AtomicU16::new(ControllerState::Running.into()),
                 progress: AtomicF32::new(0.0),
+                speed_bps: AtomicU64::new(0),
                 notify: Notify::new(),
             }),
         }
@@ -71,6 +73,14 @@ impl Controller {
         self.inner
             .progress
             .swap(progress, atomic::Ordering::Relaxed);
+    }
+
+    pub fn speed_bps(&self) -> u64 {
+        self.inner.speed_bps.load(atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_speed_bps(&self, bps: u64) {
+        self.inner.speed_bps.store(bps, atomic::Ordering::Relaxed);
     }
 
     pub fn state(&self) -> ControllerState {

@@ -22,6 +22,8 @@ pub use self::buffer_pool::{RamSlab, RamSlabPool};
 pub mod buffer_pool;
 pub use self::controller::{Controller, ControllerState};
 pub mod controller;
+pub use self::scheduler::DEVICE_SCHEDULER;
+pub mod scheduler;
 
 pub use notifiers::*;
 mod notifiers;
@@ -209,6 +211,15 @@ async fn copy_or_move(
                 ))
             });
         }
+
+        let _device_guards = {
+            let mut lock_paths: Vec<&Path> = Vec::with_capacity(from_to_pairs.len() + 1);
+            lock_paths.push(to.as_path());
+            for (from, _) in &from_to_pairs {
+                lock_paths.push(from.as_path());
+            }
+            DEVICE_SCHEDULER.acquire_for_paths(&lock_paths).await
+        };
 
         context
             .recursive_copy_or_move(from_to_pairs, method)

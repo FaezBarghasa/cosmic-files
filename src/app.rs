@@ -167,6 +167,7 @@ pub enum Action {
     OpenInNewWindow,
     OpenItemLocation,
     OpenTerminal,
+    OpenAsRoot,
     OpenWith,
     RunContextAction(usize),
     Paste,
@@ -242,6 +243,7 @@ impl Action {
             Self::OpenInNewWindow => Message::OpenInNewWindow(entity_opt),
             Self::OpenItemLocation => Message::OpenItemLocation(entity_opt),
             Self::OpenTerminal => Message::OpenTerminal(entity_opt),
+            Self::OpenAsRoot => Message::OpenAsRoot(entity_opt),
             Self::OpenWith => Message::OpenWithDialog(entity_opt),
             Self::RunContextAction(action) => {
                 Message::TabMessage(entity_opt, tab::Message::RunContextAction(*action))
@@ -388,6 +390,7 @@ pub enum Message {
     NotifyEvents(Vec<DebouncedEvent>),
     NotifyWatcher(WatcherWrapper),
     OpenTerminal(Option<Entity>),
+    OpenAsRoot(Option<Entity>),
     OpenInNewTab(Option<Entity>),
     OpenInNewWindow(Option<Entity>),
     OpenItemLocation(Option<Entity>),
@@ -3748,6 +3751,106 @@ impl Application for App {
                     log::warn!("message did not contain notify watcher");
                 }
             },
+            Message::OpenAsRoot(entity_opt) => {
+                let entity = entity_opt.unwrap_or_else(|| self.tab_model.active());
+                let mut targets: Vec<(PathBuf, bool, Option<mime_guess::Mime>)> = Vec::new();
+                if let Some(tab) = self.tab_model.data::<Tab>(entity) {
+                    if let Some(items) = tab.items_opt() {
+                        for item in items {
+                            if item.state.selected
+                                && let Some(path) = item.path_opt()
+                            {
+                                targets.push((
+                                    path.to_path_buf(),
+                                    item.metadata.is_dir(),
+                                    Some(item.mime.clone()),
+                                ));
+                            }
+                        }
+                    }
+                    if targets.is_empty()
+                        && let Some(path) = tab.location.path_opt()
+                    {
+                        targets.push((path.clone(), true, None));
+                    }
+                }
+
+                let mut tasks = Vec::new();
+                for (path, is_dir, mime_opt) in targets {
+                    if is_dir {
+                        #[cfg(feature = "gvfs")]
+                        if gvfsd_admin_available() {
+                            let (name, _) = crate::item::folder_name(&path);
+                            let uri = format!("admin://{}", path.display());
+                            let display_name = format!("{name} (root)");
+                            tasks.push(self.open_tab(
+                                Location::Network(uri, display_name, None),
+                                true,
+                                None,
+                            ));
+                            continue;
+                        }
+
+                        match env::current_exe() {
+                            Ok(exe) => {
+                                let mut cmd = build_pkexec_command(
+                                    exe.as_os_str(),
+                                    [
+                                        std::ffi::OsStr::new("--no-daemon"),
+                                        path.as_os_str(),
+                                    ],
+                                );
+                                if let Err(err) = spawn_detached(&mut cmd) {
+                                    log::error!(
+                                        "failed to open directory {} as root: {err}",
+                                        path.display()
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                log::error!("failed to resolve current exe for root open: {err}");
+                            }
+                        }
+                    } else {
+                        let mut launched = false;
+                        if let Some(mime) = mime_opt
+                            && let Some(app) = self.mime_app_cache.get(&mime).first()
+                            && let Some(app_cmd) =
+                                app.command(&[&path]).and_then(|v| v.into_iter().next())
+                        {
+                            let mut cmd = build_pkexec_command(
+                                app_cmd.get_program(),
+                                app_cmd.get_args(),
+                            );
+                            if let Err(err) = spawn_detached(&mut cmd) {
+                                log::error!(
+                                    "failed to open {} as root with {:?}: {err}",
+                                    path.display(),
+                                    app.id
+                                );
+                            } else {
+                                launched = true;
+                            }
+                        }
+
+                        if !launched {
+                            let mut cmd = build_pkexec_command(
+                                std::ffi::OsStr::new("xdg-open"),
+                                [path.as_os_str()],
+                            );
+                            if let Err(err) = spawn_detached(&mut cmd) {
+                                log::error!(
+                                    "failed to open {} as root with xdg-open: {err}",
+                                    path.display()
+                                );
+                            }
+                        }
+                    }
+                }
+                if !tasks.is_empty() {
+                    return Task::batch(tasks);
+                }
+            }
             Message::OpenTerminal(entity_opt) => {
                 if let Some(terminal) = self.mime_app_cache.terminal() {
                     let mut paths = Box::from([]);
@@ -7305,4 +7408,51 @@ pub(crate) mod test_utils {
             tab_path.display()
         );
     }
+
+    #[test]
+    fn pkexec_command_forwards_display_env_and_args() {
+        let cmd = build_pkexec_command(
+            std::ffi::OsStr::new("/usr/bin/cosmic-edit"),
+            [std::ffi::OsStr::new("/etc/hosts")],
+        );
+        assert_eq!(cmd.get_program(), "pkexec");
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args.first().copied(), Some(std::ffi::OsStr::new("env")));
+        assert!(args.ends_with(&[
+            std::ffi::OsStr::new("/usr/bin/cosmic-edit"),
+            std::ffi::OsStr::new("/etc/hosts"),
+        ]));
+    }
+}
+
+#[cfg(feature = "gvfs")]
+fn gvfsd_admin_available() -> bool {
+    Path::new("/usr/libexec/gvfsd-admin").exists()
+        || Path::new("/usr/lib/gvfs/gvfsd-admin").exists()
+}
+
+fn build_pkexec_command<I, S>(program: &std::ffi::OsStr, args: I) -> process::Command
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut cmd = process::Command::new("pkexec");
+    cmd.arg("env");
+    for var in [
+        "WAYLAND_DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "DISPLAY",
+        "XAUTHORITY",
+        "DBUS_SESSION_BUS_ADDRESS",
+    ] {
+        if let Some(val) = env::var_os(var) {
+            let mut kv = std::ffi::OsString::from(var);
+            kv.push("=");
+            kv.push(val);
+            cmd.arg(kv);
+        }
+    }
+    cmd.arg(program);
+    cmd.args(args);
+    cmd
 }
