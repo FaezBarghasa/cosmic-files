@@ -1,8 +1,10 @@
 // Copyright 2023 System76 <info@system76.com>
 // SPDX-License-Identifier: GPL-3.0-only
 
-use super::{Controller, OperationSelection, ReplaceResult, copy_unique_path};
+use super::{Controller, OperationSelection, RamSlabPool, ReplaceResult, copy_unique_path};
+use crate::config::TransferCacheConfig;
 use crate::operation::{OperationError, SYNC_BATCH, sync_to_disk};
+use std::sync::Arc;
 use anyhow::Context as AnyhowContext;
 use compio::BufResult;
 use compio::buf::{IntoInner, IoBuf};
@@ -82,6 +84,8 @@ impl OpResult {
 
 pub struct Context {
     buf: Vec<u8>,
+    pool: Arc<RamSlabPool>,
+    enable_read_ahead: bool,
     controller: Controller,
     on_progress: Box<dyn OnProgress>,
     on_replace: Pin<Box<dyn OnReplace>>,
@@ -104,9 +108,15 @@ impl<F> OnReplace for F where
 
 impl Context {
     pub fn new(controller: Controller) -> Self {
+        Self::with_transfer_cache(controller, &TransferCacheConfig::default())
+    }
+
+    pub fn with_transfer_cache(controller: Controller, cache_cfg: &TransferCacheConfig) -> Self {
+        let pool = Arc::new(RamSlabPool::from_config(cache_cfg));
         Self {
-            // 128K is the optimal upper size of a buffer.
-            buf: vec![0u8; 128 * 1024],
+            buf: vec![0u8; pool.chunk_size()],
+            pool,
+            enable_read_ahead: cache_cfg.enable_read_ahead && cache_cfg.ram_budget_mb > 0,
             controller,
             on_progress: Box::new(|_op, _progress| {}),
             on_replace: Box::pin(|_op, _count| Box::pin(async { ReplaceResult::Cancel })),
@@ -434,6 +444,10 @@ impl Op {
         result
     }
 
+    fn enable_read_ahead_pipeline(&self, ctx: &Context) -> bool {
+        ctx.enable_read_ahead && ctx.pool.max_slabs() > 1
+    }
+
     async fn run_inner(
         &mut self,
         ctx: &mut Context,
@@ -595,92 +609,204 @@ impl Op {
 
         // Prevent spamming the progress callbacks.
         let mut last_progress_update = Instant::now();
-        // io_uring/IOCP requires transferring ownership of the buffer to the kernel.
-        let mut buf_in = std::mem::take(&mut ctx.buf);
-        // Track where the current read/write position is at.
-        let mut pos = 0;
 
-        loop {
-            let BufResult(result, buf_out) = from_file.read_at(buf_in, pos).await;
+        if self.enable_read_ahead_pipeline(ctx) {
+            let queue_depth = ctx.pool.max_slabs().clamp(2, 16);
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<
+                Result<(super::RamSlab, usize, u64), std::io::Error>,
+            >(queue_depth);
+            let pool = ctx.pool.clone();
+            let controller = ctx.controller.clone();
+            let from_file_reader = from_file.clone();
 
-            let count = match result {
-                Ok(0) => {
-                    buf_in = buf_out;
-                    break;
+            let reader_handle = compio::runtime::spawn(async move {
+                let mut pos = 0u64;
+                loop {
+                    if controller.check().await.is_err() {
+                        break;
+                    }
+                    let Some(mut slab) = pool.acquire().await else {
+                        break;
+                    };
+                    let buf_in = slab.take_buf();
+                    let BufResult(result, buf_out) = from_file_reader.read_at(buf_in, pos).await;
+                    slab.put_buf(buf_out);
+
+                    match result {
+                        Ok(0) => break,
+                        Ok(count) => {
+                            let chunk_pos = pos;
+                            pos += count as u64;
+                            if tx.send(Ok((slab, count, chunk_pos))).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(why) => {
+                            let _ = tx.send(Err(why)).await;
+                            break;
+                        }
+                    }
                 }
-                Ok(count) => count,
-                Err(why) => {
-                    ctx.buf = buf_out;
-                    _ = futures::future::join(from_file.close(), to_file.close()).await;
+            });
 
+            while let Some(item) = rx.recv().await {
+                let (mut slab, count, pos) = match item {
+                    Ok(ok) => ok,
+                    Err(why) => {
+                        drop(rx);
+                        _ = reader_handle.await;
+                        _ = futures::future::join(from_file.close(), to_file.close()).await;
+
+                        #[cfg(feature = "gvfs")]
+                        if is_gvfs_fuse_path(&self.from) {
+                            tracing::warn!(
+                                ?why,
+                                "read failed on gvfs FUSE path {}, falling back to gio copy",
+                                self.from.display()
+                            );
+                            return self
+                                .gio_file_copy(ctx, progress)
+                                .await
+                                .map(|()| OpResult::continue_with(None))
+                                .map_err(Into::into);
+                        }
+
+                        tracing::error!("failed to read: {:?}", why);
+                        return Err(why).context("failed to read")?;
+                    }
+                };
+
+                let buf_out = slab.take_buf();
+                let BufResult(result, buf_out_slice) =
+                    to_file.write_all_at(buf_out.slice(..count), pos).await;
+                slab.put_buf(buf_out_slice.into_inner());
+                drop(slab);
+
+                if let Err(why) = result {
+                    drop(rx);
+                    _ = reader_handle.await;
                     #[cfg(feature = "gvfs")]
-                    if is_gvfs_fuse_path(&self.from) {
-                        tracing::warn!(
-                            ?why,
-                            "read failed on gvfs FUSE path {}, falling back to gio copy",
-                            self.from.display()
-                        );
+                    if let std::io::ErrorKind::Unsupported = why.kind() {
+                        _ = futures::future::join(from_file.close(), to_file.close()).await;
                         return self
                             .gio_file_copy(ctx, progress)
                             .await
-                            .map(|()| OpResult::continue_with(None))
+                            .map(|_| OpResult::continue_with(None))
                             .map_err(Into::into);
                     }
 
-                    tracing::error!("failed to read: {:?}", why);
-                    return Err(why).context("failed to read")?;
-                }
-            };
-
-            let BufResult(result, buf_out_slice) =
-                to_file.write_all_at(buf_out.slice(..count), pos).await;
-            let buf_out = buf_out_slice.into_inner();
-
-            if let Err(why) = result {
-                #[cfg(feature = "gvfs")]
-                if let std::io::ErrorKind::Unsupported = why.kind() {
-                    ctx.buf = buf_out;
+                    tracing::error!("failed to write: {:?}", why);
                     _ = futures::future::join(from_file.close(), to_file.close()).await;
-                    // XXX: Needs updating for flushing data to disk.
-                    return self
-                        .gio_file_copy(ctx, progress)
-                        .await
-                        .map(|_| OpResult::continue_with(None))
-                        .map_err(Into::into);
+                    return Err(why).context("failed to write")?;
                 }
 
-                tracing::error!("failed to write: {:?}", why);
-                ctx.buf = buf_out;
-                _ = futures::future::join(from_file.close(), to_file.close()).await;
-                return Err(why).context("failed to write")?;
-            }
+                progress.current_bytes += count as u64;
 
-            progress.current_bytes += count as u64;
-            pos += count as u64;
+                let current = Instant::now();
+                if current.duration_since(last_progress_update).as_millis() > 49 {
+                    last_progress_update = current;
+                    (ctx.on_progress)(self, &progress);
 
-            // Avoid spamming progress messages too early.
-            let current = Instant::now();
-            if current.duration_since(last_progress_update).as_millis() > 49 {
-                last_progress_update = current;
-                (ctx.on_progress)(self, &progress);
-
-                // Also check if the progress was cancelled.
-                if let Err(state) = ctx.controller.check().await {
-                    ctx.buf = buf_out;
-                    tracing::warn!(
-                        "operation to copy from {:?} to {:?} cancelled",
-                        self.from,
-                        self.to
-                    );
-                    _ = futures::future::join(from_file.close(), to_file.close()).await;
-                    return Err(OperationError::from_state(state, &ctx.controller).into());
+                    if let Err(state) = ctx.controller.check().await {
+                        drop(rx);
+                        _ = reader_handle.await;
+                        tracing::warn!(
+                            "operation to copy from {:?} to {:?} cancelled",
+                            self.from,
+                            self.to
+                        );
+                        _ = futures::future::join(from_file.close(), to_file.close()).await;
+                        return Err(OperationError::from_state(state, &ctx.controller).into());
+                    }
                 }
             }
 
-            buf_in = buf_out;
+            _ = reader_handle.await;
+        } else {
+            // Legacy single-buffer sequential fallback (ram_budget_mb == 0 or read-ahead disabled).
+            // io_uring/IOCP requires transferring ownership of the buffer to the kernel.
+            let mut buf_in = std::mem::take(&mut ctx.buf);
+            let mut pos = 0;
+
+            loop {
+                let BufResult(result, buf_out) = from_file.read_at(buf_in, pos).await;
+
+                let count = match result {
+                    Ok(0) => {
+                        buf_in = buf_out;
+                        break;
+                    }
+                    Ok(count) => count,
+                    Err(why) => {
+                        ctx.buf = buf_out;
+                        _ = futures::future::join(from_file.close(), to_file.close()).await;
+
+                        #[cfg(feature = "gvfs")]
+                        if is_gvfs_fuse_path(&self.from) {
+                            tracing::warn!(
+                                ?why,
+                                "read failed on gvfs FUSE path {}, falling back to gio copy",
+                                self.from.display()
+                            );
+                            return self
+                                .gio_file_copy(ctx, progress)
+                                .await
+                                .map(|()| OpResult::continue_with(None))
+                                .map_err(Into::into);
+                        }
+
+                        tracing::error!("failed to read: {:?}", why);
+                        return Err(why).context("failed to read")?;
+                    }
+                };
+
+                let BufResult(result, buf_out_slice) =
+                    to_file.write_all_at(buf_out.slice(..count), pos).await;
+                let buf_out = buf_out_slice.into_inner();
+
+                if let Err(why) = result {
+                    #[cfg(feature = "gvfs")]
+                    if let std::io::ErrorKind::Unsupported = why.kind() {
+                        ctx.buf = buf_out;
+                        _ = futures::future::join(from_file.close(), to_file.close()).await;
+                        return self
+                            .gio_file_copy(ctx, progress)
+                            .await
+                            .map(|_| OpResult::continue_with(None))
+                            .map_err(Into::into);
+                    }
+
+                    tracing::error!("failed to write: {:?}", why);
+                    ctx.buf = buf_out;
+                    _ = futures::future::join(from_file.close(), to_file.close()).await;
+                    return Err(why).context("failed to write")?;
+                }
+
+                progress.current_bytes += count as u64;
+                pos += count as u64;
+
+                let current = Instant::now();
+                if current.duration_since(last_progress_update).as_millis() > 49 {
+                    last_progress_update = current;
+                    (ctx.on_progress)(self, &progress);
+
+                    if let Err(state) = ctx.controller.check().await {
+                        ctx.buf = buf_out;
+                        tracing::warn!(
+                            "operation to copy from {:?} to {:?} cancelled",
+                            self.from,
+                            self.to
+                        );
+                        _ = futures::future::join(from_file.close(), to_file.close()).await;
+                        return Err(OperationError::from_state(state, &ctx.controller).into());
+                    }
+                }
+
+                buf_in = buf_out;
+            }
+
+            ctx.buf = buf_in;
         }
-
-        ctx.buf = buf_in;
 
         if let Some(metadata) = metadata.as_ref() {
             let mut times = fs::FileTimes::new();

@@ -12,7 +12,7 @@ use walkdir::WalkDir;
 use zip::AesMode::Aes256;
 
 use crate::app::{ArchiveType, DialogPage, Message, REPLACE_BUTTON_ID};
-use crate::config::IconSizes;
+use crate::config::{IconSizes, TransferCacheConfig};
 use crate::item::item_from_path;
 use crate::spawn_detached::spawn_detached;
 use crate::trash::{Trash, TrashExt, TrashItem};
@@ -98,6 +98,7 @@ async fn copy_or_move(
     method: Method,
     msg_tx: &Arc<TokioMutex<Sender<Message>>>,
     controller: Controller,
+    cache_cfg: TransferCacheConfig,
 ) -> Result<OperationSelection, OperationError> {
     let msg_tx = msg_tx.clone();
     let controller_c = controller.clone();
@@ -174,7 +175,7 @@ async fn copy_or_move(
             from_to_pairs_iter.collect()
         };
 
-        let mut context = Context::new(controller.clone());
+        let mut context = Context::with_transfer_cache(controller.clone(), &cache_cfg);
 
         {
             let controller = controller.clone();
@@ -673,11 +674,22 @@ impl Operation {
         }
     }
 
-    /// Perform the operation
+    /// Perform the operation with default transfer cache settings
     pub async fn perform(
         self,
         msg_tx: &Arc<TokioMutex<Sender<Message>>>,
         controller: Controller,
+    ) -> Result<OperationSelection, OperationError> {
+        self.perform_with_cache(msg_tx, controller, TransferCacheConfig::default())
+            .await
+    }
+
+    /// Perform the operation with explicit transfer cache settings
+    pub async fn perform_with_cache(
+        self,
+        msg_tx: &Arc<TokioMutex<Sender<Message>>>,
+        controller: Controller,
+        cache_cfg: TransferCacheConfig,
     ) -> Result<OperationSelection, OperationError> {
         let controller_clone = controller.clone();
 
@@ -765,23 +777,29 @@ impl Operation {
                                     .map_err(|e| OperationError::from_err(e, &controller))?;
 
                                 let total_paths = paths.len();
-                                let mut buffer = vec![0; 4 * 1024 * 1024];
+                                let mut buffer =
+                                    vec![0; cache_cfg.effective_chunk_size_bytes().max(64 * 1024)];
                                 for (i, path) in paths.iter().enumerate() {
-                                    futures::executor::block_on(async {
-                                        controller
-                                            .check()
-                                            .await
-                                            .map_err(|s| OperationError::from_state(s, &controller))
-                                    })?;
+                                    if let Err(state) = controller.check_fast() {
+                                        return Err(OperationError::from_state(state, &controller));
+                                    }
+                                    if controller.is_paused() {
+                                        futures::executor::block_on(async {
+                                            controller
+                                                .check()
+                                                .await
+                                                .map_err(|s| {
+                                                    OperationError::from_state(s, &controller)
+                                                })
+                                        })?;
+                                    }
 
                                     controller.set_progress((i as f32) / total_paths as f32);
 
                                     let mut zip_options = zip::write::SimpleFileOptions::default();
-                                    if password.is_some() {
-                                        zip_options = zip_options.with_aes_encryption(
-                                            Aes256,
-                                            password.as_deref().unwrap(),
-                                        );
+                                    if let Some(pw) = password.as_deref() {
+                                        zip_options =
+                                            zip_options.with_aes_encryption(Aes256, pw);
                                     }
                                     if let Some(relative_path) = path
                                         .strip_prefix(relative_root)
@@ -869,7 +887,7 @@ impl Operation {
                 .map_err(wrap_compio_spawn_error)?
             }
             Self::Copy { paths, to } => {
-                copy_or_move(paths, to, Method::Copy, msg_tx, controller).await
+                copy_or_move(paths, to, Method::Copy, msg_tx, controller, cache_cfg).await
             }
             Self::Delete { paths } => {
                 let total = paths.len();
@@ -1022,6 +1040,7 @@ impl Operation {
                     Method::Move { cross_device_copy },
                     msg_tx,
                     controller,
+                    cache_cfg,
                 )
                 .await
             }

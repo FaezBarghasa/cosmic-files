@@ -1253,6 +1253,7 @@ impl App {
         let id = self.pending_operation_id;
         let controller = Controller::default();
         let compio_tx = self.compio_tx.clone();
+        let transfer_cache = self.config.transfer_cache;
 
         self.pending_operation_id += 1;
         if operation.show_progress_notification() {
@@ -1271,7 +1272,10 @@ impl App {
 
             _ = compio_tx
                 .send(Box::pin(async move {
-                    let msg = match operation.perform(&msg_tx_clone, controller).await {
+                    let msg = match operation
+                        .perform_with_cache(&msg_tx_clone, controller, transfer_cache)
+                        .await
+                    {
                         Ok(result_paths) => Message::PendingComplete(id, result_paths),
                         Err(err) => Message::PendingError(id, err),
                     };
