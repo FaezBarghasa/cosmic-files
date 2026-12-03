@@ -2243,8 +2243,8 @@ impl App {
                 .title(fl!("transfer-cache"))
                 .add({
                     let max_mb = crate::config::TransferCacheConfig::max_safe_ram_mb()
-                        .unwrap_or(2048)
-                        .min(4096);
+                        .unwrap_or(65_536)
+                        .min(65_536);
                     let ram_mb = self.config.transfer_cache.ram_budget_mb.min(max_mb);
                     let label = if ram_mb == 0 {
                         fl!("transfer-ram-budget-legacy")

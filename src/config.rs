@@ -227,7 +227,8 @@ impl TransferCacheConfig {
     pub const MIN_CHUNK_KB: u32 = 128;
     pub const MAX_CHUNK_KB: u32 = 16 * 1024;
 
-    /// Returns an upper bound in MiB equal to 50% of `MemAvailable` on Linux, or `None` if unavailable.
+    /// Returns an upper bound in MiB equal to 80% of `MemAvailable` on Linux (up to 64 GiB),
+    /// or `None` if unavailable.
     pub fn max_safe_ram_mb() -> Option<u32> {
         #[cfg(target_os = "linux")]
         {
@@ -235,8 +236,8 @@ impl TransferCacheConfig {
             for line in meminfo.lines() {
                 if let Some(rest) = line.strip_prefix("MemAvailable:") {
                     let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-                    let half_mb = (kb / 1024) / 2;
-                    return Some(half_mb.clamp(64, u64::from(u32::MAX)) as u32);
+                    let safe_mb = (kb / 1024) * 4 / 5;
+                    return Some(safe_mb.clamp(64, 65_536) as u32);
                 }
             }
             None

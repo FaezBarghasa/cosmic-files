@@ -617,32 +617,47 @@ impl Op {
             >(queue_depth);
             let pool = ctx.pool.clone();
             let controller = ctx.controller.clone();
-            let from_file_reader = from_file.clone();
+            let from_path = self.from.clone();
 
-            let reader_handle = compio::runtime::spawn(async move {
+            // Run the source reader on a dedicated Tokio blocking thread so it executes
+            // in parallel with the destination writer on another OS thread.
+            let reader_handle = tokio::task::spawn_blocking(move || {
+                use std::io::Read;
+                let mut file = match fs::File::open(&from_path) {
+                    Ok(f) => f,
+                    Err(why) => {
+                        let _ = tx.blocking_send(Err(why));
+                        return;
+                    }
+                };
                 let mut pos = 0u64;
                 loop {
-                    if controller.check().await.is_err() {
+                    if controller.check_fast().is_err() {
                         break;
                     }
-                    let Some(mut slab) = pool.acquire().await else {
+                    if controller.is_paused()
+                        && futures::executor::block_on(controller.check()).is_err()
+                    {
+                        break;
+                    }
+                    let Some(mut slab) = futures::executor::block_on(pool.acquire()) else {
                         break;
                     };
-                    let buf_in = slab.take_buf();
-                    let BufResult(result, buf_out) = from_file_reader.read_at(buf_in, pos).await;
-                    slab.put_buf(buf_out);
+                    let mut buf = slab.take_buf();
+                    let res = file.read(&mut buf);
+                    slab.put_buf(buf);
 
-                    match result {
+                    match res {
                         Ok(0) => break,
                         Ok(count) => {
                             let chunk_pos = pos;
                             pos += count as u64;
-                            if tx.send(Ok((slab, count, chunk_pos))).await.is_err() {
+                            if tx.blocking_send(Ok((slab, count, chunk_pos))).is_err() {
                                 break;
                             }
                         }
                         Err(why) => {
-                            let _ = tx.send(Err(why)).await;
+                            let _ = tx.blocking_send(Err(why));
                             break;
                         }
                     }
